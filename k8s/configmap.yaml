@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fastapi-config
+  namespace: default
+  labels:
+    app: fastapi-app
+data:
+  environment: "production"
+  log_level: "info"
+  api_title: "FastAPI AKS Demo"
+  api_version: "1.0.0"
