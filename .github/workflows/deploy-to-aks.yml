@@ -1,0 +1,111 @@
+name: Deploy FastAPI to AKS
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  REGISTRY_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
+  REGISTRY_USERNAME: ${{ secrets.ACR_USERNAME }}
+  REGISTRY_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+  IMAGE_NAME: fastapi-app
+  KUBECONFIG: ${{ secrets.KUBE_CONFIG }}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Set build variables
+      run: |
+        echo "IMAGE_TAG=$(echo ${{ github.sha }} | cut -c1-7)" >> $GITHUB_ENV
+        echo "IMAGE_FULL=${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:$(echo ${{ github.sha }} | cut -c1-7)" >> $GITHUB_ENV
+    
+    - name: Build Docker image
+      run: |
+        docker build -t ${{ env.IMAGE_FULL }} .
+        docker tag ${{ env.IMAGE_FULL }} ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:latest
+    
+    - name: Push to Azure Container Registry
+      run: |
+        echo ${{ secrets.ACR_PASSWORD }} | docker login -u ${{ secrets.ACR_USERNAME }} --password-stdin ${{ secrets.ACR_LOGIN_SERVER }}
+        docker push ${{ env.IMAGE_FULL }}
+        docker push ${{ secrets.ACR_LOGIN_SERVER }}/${{ env.IMAGE_NAME }}:latest
+    
+    - name: Authenticate to Azure
+      uses: azure/login@v1
+      with:
+        creds: ${{ secrets.AZURE_CREDENTIALS }}
+    
+    - name: Set AKS context
+      run: |
+        az aks get-credentials \
+          --resource-group ${{ secrets.CLUSTER_RESOURCE_GROUP }} \
+          --name ${{ secrets.CLUSTER_NAME }} \
+          --overwrite-existing
+    
+    - name: Apply Kubernetes ConfigMap
+      run: |
+        kubectl apply -f k8s/configmap.yaml
+    
+    - name: Apply Kubernetes Service
+      run: |
+        kubectl apply -f k8s/service.yaml
+    
+    - name: Update Deployment image
+      run: |
+        sed "s|ACR_NAME|${{ secrets.ACR_LOGIN_SERVER }}|g; s|COMMIT_SHA|${{ env.IMAGE_TAG }}|g" k8s/deployment.yaml | kubectl apply -f -
+    
+    - name: Verify rollout
+      run: |
+        kubectl rollout status deployment/fastapi-app --timeout=5m
+    
+    - name: Get service info
+      run: |
+        echo "=== Deployment Status ==="
+        kubectl get deployments
+        echo ""
+        echo "=== Pod Status ==="
+        kubectl get pods
+        echo ""
+        echo "=== Service Status ==="
+        kubectl get svc fastapi-service
+        echo ""
+        echo "=== Recent Events ==="
+        kubectl get events --sort-by='.lastTimestamp' | tail -10
+
+    - name: Run smoke tests
+      run: |
+        # Get the LoadBalancer IP
+        SERVICE_IP=$(kubectl get svc fastapi-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+        
+        # Wait for LoadBalancer IP to be assigned
+        RETRIES=0
+        while [ -z "$SERVICE_IP" ] && [ $RETRIES -lt 12 ]; do
+          echo "Waiting for LoadBalancer IP assignment... ($RETRIES/12)"
+          sleep 10
+          SERVICE_IP=$(kubectl get svc fastapi-service -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          RETRIES=$((RETRIES+1))
+        done
+        
+        if [ -z "$SERVICE_IP" ]; then
+          echo "Warning: LoadBalancer IP not assigned yet. This may take a few minutes."
+        else
+          echo "Testing API endpoints..."
+          curl -s http://$SERVICE_IP/ | jq .
+          curl -s http://$SERVICE_IP/health | jq .
+          curl -s http://$SERVICE_IP/api/items | jq .
+        fi
+    
+    - name: Logout from Azure
+      if: always()
+      run: |
+        az logout
